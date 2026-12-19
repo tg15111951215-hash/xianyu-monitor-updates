@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "minVersion": "1.0.0",
+  "file": "app.cjs",
+  "sha256": "2dd6afbaece5944993ebe60be7a521489307335fb7da3d0cd845ee922399c967",
+  "notes": "首个带自动更新+卡密的版本"
+}
