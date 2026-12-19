@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minVersion": "1.0.0",
   "file": "app.cjs",
-  "sha256": "2dd6afbaece5944993ebe60be7a521489307335fb7da3d0cd845ee922399c967",
-  "notes": "首个带自动更新+卡密的版本"
+  "sha256": "cb5dbb3ab4017005ace8375cabdf0392875fb2dc800010e5eedec9aa2b7a1dbe",
+  "notes": "地区定向搜索：填城市就只搜该城市（填全国=全国搜），每轮看60台，推送更多更准"
 }
