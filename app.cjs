@@ -63,6 +63,18 @@ function log(...a) {
   } catch {
   }
 }
+function friendlyError(raw, cooldownUntil = 0) {
+  const t = String(raw || "");
+  const until = cooldownUntil ? new Date(cooldownUntil).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+  const wait = until ? `预计 ${until} 自动恢复，` : "";
+  if (/TOKEN_EXPIRED|TOKEN_EXOIRED|TOKEN_EMPTY|令牌过期/.test(t))
+    return { kind: "token-expired", message: `闲鱼令牌过期了，这是正常现象，不用操作。${wait}等约 10 分钟程序会自动恢复，别反复点「立即检查」。如果半小时后还不行，再点重新扫码登录。` };
+  if (/RGV587|被挤爆|FAIL_SYS_USER_VALIDATE|punish|captcha/i.test(t))
+    return { kind: "rate-limited", message: `闲鱼限流了（被挤爆），不是程序坏了，不用操作。${wait}冷却结束后自动恢复，这段时间的新车恢复后会补推，别反复点「立即检查」。` };
+  if (/SESSION_EXPIRED|Session过期|登录已过期|未登录/.test(t))
+    return { kind: "login-expired", message: `闲鱼登录到期了，点重新扫码登录，用闲鱼 App 扫一下就好，设置和卡密都不受影响。` };
+  return { kind: "other", message: `刚才查的时候出了点小问题，不用操作，${wait}程序下一轮会自动再试。如果一直这样，把日志发给发你程序的人看看。` };
+}
 function loadState() {
   try {
     return JSON.parse(import_node_fs.default.readFileSync(STATE_FILE, "utf8"));
@@ -72,6 +84,7 @@ function loadState() {
 }
 function saveState(s) {
   s.seenIds = [...new Set(s.seenIds)].slice(-5e3);
+  if (Array.isArray(s.seenDropKeys)) s.seenDropKeys = [...new Set(s.seenDropKeys)].slice(-5e3);
   import_node_fs.default.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
 }
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -243,7 +256,7 @@ var KNOWN_PLACES = [...MUNICIPALITIES, ...PROVINCES, ...Object.keys(CITY_PROVINC
 function regionTarget(region = config.region) {
   const raw = String(region || "").trim().replace(/[\s/、,，]+/g, "");
   if (!raw || raw === "全国" || raw === "全国各地") return null;
-  const name = raw.replace(/省/g, "").replace(/市$/, "");
+  const name = raw.replace(/^全/, "").replace(/省/g, "").replace(/市$/, "");
   if (MUNICIPALITIES.includes(name)) return { province: name, city: name, label: name };
   if (CITY_PROVINCE[name]) return { province: CITY_PROVINCE[name], city: name, label: name };
   if (PROVINCES.includes(name)) return { province: name, city: "", label: name };
@@ -255,7 +268,7 @@ function regionTarget(region = config.region) {
   }
   return { province: name, city: name, label: name };
 }
-async function mtopSearch(keyword) {
+async function mtopSearch(keyword, sortField) {
   const target = regionTarget();
   const divisionList = target ? [{ province: target.province, city: target.city }] : [];
   const dataObj = {
@@ -263,8 +276,8 @@ async function mtopSearch(keyword) {
     keyword,
     fromFilter: divisionList.length > 0,
     rowsPerPage: 60,
-    sortValue: config.sortValue || "desc",
-    sortField: config.sortField || "publishTime",
+    sortValue: "desc",
+    sortField: sortField || config.sortField || "publishTime",
     customDistance: "",
     gps: "",
     propValueStr: {},
@@ -362,10 +375,38 @@ function extractItems(json) {
     else if (typeof publishTime === "number" && publishTime > 1e9) publishTime = new Date(publishTime * 1e3).toISOString();
     const sellerId = deepFind(main2, ["sellerId", "seller_id", "userId", "ownerId", "publishUserId", "accountId"]);
     const sellerNick = deepFind(main2, ["userNickName", "sellerNick", "sellerName", "nickName", "nick", "userName", "accountNick"]);
-    const sellerType = deepFind(main2, ["sellerType", "userType", "accountType", "identityType", "sellerIdentity"]);
+    const sellerType = deepFind(main2, ["sellerType", "userType", "accountType", "identityType", "sellerIdentity", "userIdentityShow"]);
     const merchantFlag = deepFind(main2, ["isMerchant", "isShop", "merchantFlag", "isEnterprise", "isProSeller", "shopFlag"]);
+    const fishShop = deepFind(main2, ["userIsUseFishShopCard"]);
     const sellerItemCount = deepFind(main2, ["userItemCount", "sellerItemCount", "onSaleCount", "itemCount", "publishCount", "sellingCount"]);
     const sellerTag = deepFind(main2, ["sellerTag", "userTag", "identityTag", "badgeText", "creditTag", "sellerCreditTag"]);
+    const oriPrice = parsePrice(deepFind(main2, ["oriPrice", "originalPrice", "originPrice", "beforePrice"]));
+    const reducePrice = parsePrice(deepFind(main2, ["reducePrice", "priceDrop", "dropPrice", "reduceAmount"]));
+    let dropTime = deepFind(main2, ["reduceTime", "priceReduceTime", "dropTime", "priceDropTime", "reducePriceTime"]);
+    if (typeof dropTime === "number" && dropTime > 1e12) dropTime = new Date(dropTime).toISOString();
+    else if (typeof dropTime === "number" && dropTime > 1e9) dropTime = new Date(dropTime * 1e3).toISOString();
+    let dropPercent = null, dropText = null;
+    {
+      const texts = [];
+      const collectText = (o, d) => {
+        if (!o || d > 6) return;
+        if (typeof o === "string") {
+          if (/降价/.test(o) && o.length < 60) texts.push(o);
+          return;
+        }
+        if (typeof o === "object") for (const v of Object.values(o)) collectText(v, d + 1);
+      };
+      collectText(main2, 0);
+      for (const t of texts) {
+        const pm = t.match(/累计降价\s*(\d+(?:\.\d+)?)\s*%/);
+        if (pm && dropPercent == null) dropPercent = Number(pm[1]);
+        const tm = t.match(/(刚刚|\d+\s*(?:分钟|小时|天)前)降价/);
+        if (tm && !dropTime) dropTime = tm[1];
+        if (!dropText && /降价/.test(t)) dropText = t.trim();
+      }
+    }
+    if (dropPercent == null && oriPrice && price && oriPrice > price)
+      dropPercent = Math.round((oriPrice - price) / oriPrice * 100);
     items.push({
       id,
       title,
@@ -378,6 +419,12 @@ function extractItems(json) {
       merchantFlag: merchantFlag != null ? String(merchantFlag) : null,
       sellerItemCount: sellerItemCount != null && Number.isFinite(Number(sellerItemCount)) ? Number(sellerItemCount) : null,
       sellerTag: sellerTag != null ? String(sellerTag) : null,
+      fishShop: fishShop === true || fishShop === "true",
+      oriPrice: oriPrice && price && oriPrice > price ? oriPrice : null,
+      reducePrice: reducePrice || (oriPrice && price && oriPrice > price ? oriPrice - price : null),
+      dropPercent,
+      dropTime: dropTime ? String(dropTime) : null,
+      dropText,
       url: `https://www.goofish.com/item?id=${id}`
     });
   }
@@ -405,6 +452,10 @@ function classifySeller(it, sellerCounts) {
     score += 3;
     reasons.push(`卖家标签=${it.sellerTag}`);
   }
+  if (it.fishShop) {
+    score += 2;
+    reasons.push("闲鱼小铺/店铺卡");
+  }
   if (it.sellerNick && (config.merchantNickWords || []).some((w) => it.sellerNick.includes(w))) {
     score += 3;
     reasons.push(`昵称像商家:${it.sellerNick}`);
@@ -423,21 +474,61 @@ function classifySeller(it, sellerCounts) {
     reasons.push("同卖家本轮2条");
   }
   const text = it.title || "";
-  for (const w of config.merchantExcludeWords || []) if (text.includes(w)) {
-    score += 2;
-    reasons.push(`商家词:${w}`);
-  }
-  for (const w of config.merchantSuspectWords || []) if (text.includes(w)) {
-    score += 1;
-    reasons.push(`疑似词:${w}`);
-  }
+  const countedWords = [];
+  const wordHit = (w) => {
+    let i = text.indexOf(w);
+    while (i >= 0) {
+      const after = text.slice(i + w.length, i + w.length + 6);
+      const before = text.slice(Math.max(0, i - 4), i);
+      if (!/勿扰|不要|不包|不发|不寄/.test(after) && !/(不|别|勿|无需|拒绝)$/.test(before)) return true;
+      i = text.indexOf(w, i + 1);
+    }
+    return false;
+  };
+  const scoreWords = (words, points, label) => {
+    for (const w of [...words || []].sort((a, b) => b.length - a.length)) {
+      if (countedWords.some((c) => c.includes(w) || w.includes(c))) continue;
+      if (wordHit(w)) {
+        score += points;
+        reasons.push(`${label}:${w}`);
+        countedWords.push(w);
+      }
+    }
+  };
+  scoreWords(config.merchantExcludeWords, 2, "商家词");
+  scoreWords(config.merchantSuspectWords, 1, "疑似词");
   for (const w of config.personalSignalWords || []) if (text.includes(w)) {
     score -= 2;
     reasons.push(`个人信号:${w}`);
   }
-  const excludeAt = config.merchantExcludeScore ?? 3;
+  const excludeAt = config.merchantExcludeScore ?? 4;
   const verdict = score >= excludeAt ? "merchant" : score >= 1 ? "suspected" : "personal";
   return { verdict, score, reasons };
+}
+function parsePublishTimeMs(v, now = Date.now()) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v > 1e12 ? v : v > 1e9 ? v * 1e3 : null;
+  const s = String(v).trim();
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return n > 1e12 ? n : n > 1e9 ? n * 1e3 : null;
+  }
+  const rel = s.match(/(\d+)\s*(分钟|小时|天|周|个月|月|年)前/);
+  if (rel) {
+    const unitMs = { "分钟": 6e4, "小时": 36e5, "天": 864e5, "周": 6048e5, "个月": 2592e6, "月": 2592e6, "年": 31536e6 }[rel[2]];
+    return now - Number(rel[1]) * unitMs;
+  }
+  if (/刚刚|刚才/.test(s)) return now;
+  const t = Date.parse(s.replace(" ", "T"));
+  return Number.isFinite(t) ? t : null;
+}
+function publishAgeVerdict(it, now = Date.now()) {
+  const maxAgeMs = (config.maxPublishAgeHours ?? 6) * 36e5;
+  const t = parsePublishTimeMs(it.publishTime, now);
+  if (t == null) return { ok: false, reason: "missing-publishTime" };
+  const ageMs = now - t;
+  if (ageMs > maxAgeMs) return { ok: false, reason: `old-publishTime age=${(ageMs / 36e5).toFixed(1)}h` };
+  return { ok: true, reason: `age=${Math.max(0, ageMs / 6e4).toFixed(0)}min` };
 }
 function passesFilters(it) {
   if (config.priceMin != null && (it.price == null || it.price < config.priceMin)) return false;
@@ -457,13 +548,23 @@ function passesFilters(it) {
 function notifyWeChat(text) {
   throw new Error("未配置钉钉 webhook，请先在客户端设置里填写钉钉机器人地址。");
 }
+function dropInfoText(it) {
+  if (it._source !== "drop") return "";
+  const bits = [];
+  if (it.oriPrice) bits.push(`原价¥${it.oriPrice}`);
+  if (it.reducePrice) bits.push(`降了¥${it.reducePrice}`);
+  if (it.dropPercent != null) bits.push(`累计降价${it.dropPercent}%`);
+  if (it.dropTime) bits.push(`降价时间：${String(it.dropTime).replace("T", " ").slice(0, 16)}`);
+  else if (it.dropText) bits.push(it.dropText);
+  return bits.length ? `（${bits.join("，")}）` : "（刚降价）";
+}
 function formatBatch(items) {
-  const lines = [`🏍️ 闲鱼新上架摩托（${config.region || ""} · ¥${config.priceMin}–${config.priceMax}）`];
+  const lines = [`🏍️ 闲鱼新上架/新降价摩托（${config.region || ""} · ¥${config.priceMin}–${config.priceMax}）`];
   for (const it of items) {
     lines.push(
       "",
-      it.title || "(无标题)",
-      `价格：¥${it.price ?? "?"}${it.area ? `｜地点：${it.area}` : ""}${it.sellerNick ? `｜卖家：${it.sellerNick}` : ""}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}${it.publishTime ? `｜发布：${it.publishTime}` : ""}`,
+      (it._source === "drop" ? "【新降价】" : "") + (it.title || "(无标题)"),
+      `价格：¥${it.price ?? "?"}${dropInfoText(it)}${it.area ? `｜地点：${it.area}` : ""}${it.sellerNick ? `｜卖家：${it.sellerNick}` : ""}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}${it.publishTime ? `｜发布：${it.publishTime}` : ""}`,
       `点这里看商品：${it.url}`
     );
   }
@@ -483,13 +584,13 @@ function loadDingtalkWebhook() {
 var mdEscape = (s) => String(s || "").replace(/([\\`*_{}[\]()#+\-.!|<>])/g, "\\$1");
 function formatDingtalkMarkdown(items) {
   const keyword = config.dingtalkKeyword || "闲鱼";
-  let title = `闲鱼 xianyu 新上架摩托（${config.region || ""} · ¥${config.priceMin}–${config.priceMax}）`;
+  let title = `闲鱼 xianyu 新上架/新降价摩托（${config.region || ""} · ¥${config.priceMin}–${config.priceMax}）`;
   if (!title.includes(keyword)) title = `${keyword} ${title}`;
   const parts = [`## 🏍️ ${mdEscape(title)}`];
   for (const it of items) {
     parts.push(
-      `**${mdEscape(it.title || "(无标题)")}**`,
-      `价格：**¥${it.price ?? "?"}**${it.area ? `｜地点：${it.area}` : ""}${it.sellerNick ? `｜卖家：${mdEscape(it.sellerNick)}` : ""}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}${it.publishTime ? `｜发布：${String(it.publishTime).replace("T", " ").slice(0, 16)}` : ""}`,
+      `**${it._source === "drop" ? "【新降价】" : ""}${mdEscape(it.title || "(无标题)")}**`,
+      `价格：**¥${it.price ?? "?"}**${dropInfoText(it)}${it.area ? `｜地点：${it.area}` : ""}${it.sellerNick ? `｜卖家：${mdEscape(it.sellerNick)}` : ""}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}${it.publishTime ? `｜发布：${String(it.publishTime).replace("T", " ").slice(0, 16)}` : ""}`,
       `[👉 点我打开闲鱼商品](${it.url})`,
       `[👉 APP直达点我](fleamarket://item?id=${it.id})`,
       `APP直达（长按复制）：fleamarket://item?id=${it.id}`,
@@ -575,17 +676,22 @@ async function runMain(opts = {}) {
     }
   }
   if (Date.now() < (state.cooldownUntil || 0) && !dryRun) {
-    log(`COOLDOWN until ${new Date(state.cooldownUntil).toISOString()} (errorCount=${state.errorCount})`);
+    log(`COOLDOWN 冷却中，还剩约 ${Math.max(1, Math.ceil((state.cooldownUntil - Date.now()) / 6e4))} 分钟自动恢复，不用操作（until ${new Date(state.cooldownUntil).toISOString()} errorCount=${state.errorCount}）`);
     saveState(state);
     return { code: 2, cooldownUntil: state.cooldownUntil, state };
   }
   const seen = new Set(state.seenIds);
   const all = /* @__PURE__ */ new Map();
-  const keywords = config.keywords?.length ? config.keywords : ["巡航摩托车"];
+  const keywords = config.keywords?.length ? config.keywords : [""];
   const kwIndex = ((state.keywordIndex || 0) % keywords.length + keywords.length) % keywords.length;
   const runKeywords = config.keywordsPerRun > 1 ? keywords.slice(kwIndex, kwIndex + config.keywordsPerRun) : [keywords[kwIndex]];
   let searchError = null;
   const succeededKeywords = [];
+  const succeededDropKeywords = [];
+  const watchDrop = config.watchPriceDrop !== false;
+  state.roundCounter = (state.roundCounter || 0) + 1;
+  const doDropThisRound = watchDrop && state.roundCounter % 2 === 1;
+  if (watchDrop) log(`本轮查新发布${doDropThisRound ? " + 新降价" : "（新降价隔一轮查，下一轮查）"}`);
   if (!dryRun) await sleep(jitter(config.startJitterMs || [0, 3e4]));
   for (let i = 0; i < runKeywords.length; i++) {
     if (i > 0) await sleep(jitter(config.requestDelayMs || [6e3, 12e3]));
@@ -593,10 +699,14 @@ async function runMain(opts = {}) {
     try {
       const json = await mtopSearch(kw);
       const items = extractItems(json);
-      log(`SEARCH "${kw}" -> ${items.length} items (cookies=${hasCookies2 ? "yes" : "no"})`);
-      for (const it of items) if (!all.has(it.id)) {
-        it._kw = kw;
-        all.set(it.id, it);
+      log(`SEARCH[新发布] "${kw}" -> ${items.length} items (cookies=${hasCookies2 ? "yes" : "no"})`);
+      for (const it of items) {
+        const k = "pub|" + it.id;
+        if (!all.has(k)) {
+          it._kw = kw;
+          it._source = "publish";
+          all.set(k, it);
+        }
       }
       succeededKeywords.push(kw);
       state.keywordIndex = (kwIndex + i + 1) % keywords.length;
@@ -605,13 +715,37 @@ async function runMain(opts = {}) {
       searchError = e;
       break;
     }
+    if (doDropThisRound) {
+      try {
+        if (!dryRun) await sleep(jitter(config.requestDelayMs || [6e3, 12e3]));
+        const json = await mtopSearch(kw, "reduce");
+        const items = extractItems(json);
+        log(`SEARCH[新降价] "${kw}" -> ${items.length} items`);
+        for (const it of items) {
+          const k = "drop|" + it.id;
+          if (!all.has(k)) {
+            it._kw = kw;
+            it._source = "drop";
+            all.set(k, it);
+          }
+        }
+        succeededDropKeywords.push(kw);
+      } catch (e) {
+        if (e.blocked) {
+          searchError = e;
+          break;
+        }
+        log(`WARN 新降价这轮没查成，不用操作，下一轮自动再试（原始错误：${e.message}）`);
+      }
+    }
   }
   if (searchError && all.size === 0) {
     state.errorCount = (state.errorCount || 0) + 1;
     state.lastError = `${(/* @__PURE__ */ new Date()).toISOString()} ${searchError.message}`;
     const backoffMin = searchError.blocked ? config.blockedCooldownMinutes || 60 : config.errorCooldownMinutes || 10;
     state.cooldownUntil = Date.now() + backoffMin * 6e4;
-    log(`ERROR${searchError.blocked ? " BLOCKED" : ""} count=${state.errorCount} cooldown=${backoffMin}m:: ${searchError.message}`);
+    state.lastErrorFriendly = friendlyError(searchError.message, state.cooldownUntil).message;
+    log(`ERROR${searchError.blocked ? " BLOCKED" : ""} count=${state.errorCount} cooldown=${backoffMin}m:: ${state.lastErrorFriendly}（原始错误：${searchError.message}）`);
     saveState(state);
     return { code: searchError.blocked ? 2 : 1, error: searchError.message, blocked: !!searchError.blocked, cooldownUntil: state.cooldownUntil, state };
   }
@@ -620,7 +754,8 @@ async function runMain(opts = {}) {
     state.lastError = `${(/* @__PURE__ */ new Date()).toISOString()} ${searchError.message}`;
     const backoffMin = searchError.blocked ? config.blockedCooldownMinutes || 60 : config.errorCooldownMinutes || 10;
     state.cooldownUntil = Date.now() + backoffMin * 6e4;
-    log(`PARTIAL ERROR${searchError.blocked ? " BLOCKED" : ""} after ${all.size} items, cooldown=${backoffMin}m:: ${searchError.message}`);
+    state.lastErrorFriendly = friendlyError(searchError.message, state.cooldownUntil).message;
+    log(`PARTIAL ERROR${searchError.blocked ? " BLOCKED" : ""} after ${all.size} items, cooldown=${backoffMin}m:: ${state.lastErrorFriendly}（原始错误：${searchError.message}）`);
   }
   const sellerCounts = /* @__PURE__ */ new Map();
   for (const it of all.values()) {
@@ -639,10 +774,15 @@ async function runMain(opts = {}) {
     else matched.push(it);
   }
   log(`MATCHED ${matched.length}/${all.size} after filters (region=${config.region} price=${config.priceMin}-${config.priceMax} preferPersonal=${!!config.preferPersonalSellers} merchantExcluded=${merchantExcluded.length})`);
-  for (const it of matched.slice(0, 10)) log(` KEEP[${it.sellerVerdict} score=${it.sellerScore}${it.sellerReasons.length ? " " + it.sellerReasons.join(",") : ""}] ¥${it.price} ${it.area || "?"} 卖家=${it.sellerNick || "?"} ${it.title} ${it.url}`);
+  for (const it of matched.slice(0, 10)) log(` KEEP[${it._source === "drop" ? "新降价 " : ""}${it.sellerVerdict} score=${it.sellerScore}${it.sellerReasons.length ? " " + it.sellerReasons.join(",") : ""}] ¥${it.price} ${it.area || "?"} 卖家=${it.sellerNick || "?"} 发布=${it.publishTime || "无"} ${it.title} ${it.url}`);
   for (const it of merchantExcluded.slice(0, 10)) log(` EXCLUDE[merchant score=${it.sellerScore} ${it.sellerReasons.join(",")}] ¥${it.price} ${it.area || "?"} 卖家=${it.sellerNick || "?"} ${it.title} ${it.url}`);
-  for (const it of merchantExcluded) seen.add(it.id);
-  const fresh = matched.filter((it) => !seen.has(it.id));
+  const seenDrop = new Set(state.seenDropKeys || []);
+  const dropKey = (it) => `${it.id}:${it.price ?? "?"}`;
+  for (const it of merchantExcluded) {
+    if (it._source === "drop") seenDrop.add(dropKey(it));
+    else seen.add(it.id);
+  }
+  const fresh = matched.filter((it) => it._source === "drop" ? !seenDrop.has(dropKey(it)) : !seen.has(it.id));
   let toNotify = fresh;
   const regionKey = regionTarget()?.label || "全国";
   const baseKey = (kw) => `${regionKey}|${kw}`;
@@ -650,20 +790,71 @@ async function runMain(opts = {}) {
   if (config.baselineOnFirstRun) {
     const cutoff = Date.now() - (config.recentBaselineMinutes || 30) * 6e4;
     const newKws = succeededKeywords.filter((kw) => !baselined.has(baseKey(kw)));
-    if (newKws.length) {
-      toNotify = fresh.filter((it) => baselined.has(baseKey(it._kw)) || it.publishTime && Date.parse(it.publishTime) > cutoff);
-      log(`BASELINE region=${regionKey} keywords [${newKws.join(",")}]: ${fresh.length} existing matched, ${toNotify.length} very recent -> notify`);
+    const dropBaselined = new Set(state.baselinedDropKeywords || []);
+    const newDropKws = succeededDropKeywords.filter((kw) => !dropBaselined.has(baseKey(kw)));
+    if (newKws.length || newDropKws.length) {
+      toNotify = fresh.filter((it) => {
+        if (it._source === "drop") {
+          if (dropBaselined.has(baseKey(it._kw))) return true;
+          const t = parsePublishTimeMs(it.dropTime);
+          return t != null && t > cutoff;
+        }
+        return baselined.has(baseKey(it._kw)) || it.publishTime && Date.parse(it.publishTime) > cutoff;
+      });
+      log(`BASELINE region=${regionKey} 新发布[${newKws.join(",")}] 新降价[${newDropKws.join(",")}]: ${fresh.length} existing matched, ${toNotify.length} very recent -> notify`);
     }
     for (const kw of succeededKeywords) baselined.add(baseKey(kw));
     state.baselinedKeywords = [...baselined].slice(-200);
+    for (const kw of succeededDropKeywords) dropBaselined.add(baseKey(kw));
+    state.baselinedDropKeywords = [...dropBaselined].slice(-200);
   }
   state.baselineDone = true;
-  for (const it of matched) seen.add(it.id);
+  {
+    const now = Date.now();
+    const kept = [];
+    const skipped = [];
+    for (const it of toNotify) {
+      if (it._source === "drop") {
+        const t = parsePublishTimeMs(it.dropTime, now);
+        if (t != null && now - t > (config.maxPublishAgeHours ?? 6) * 36e5)
+          skipped.push({ it, reason: `old-dropTime age=${((now - t) / 36e5).toFixed(1)}h` });
+        else kept.push(it);
+        continue;
+      }
+      const v = publishAgeVerdict(it, now);
+      if (v.ok) kept.push(it);
+      else skipped.push({ it, reason: v.reason });
+    }
+    if (skipped.length) {
+      const byReason = {};
+      for (const sk of skipped) {
+        const k = sk.reason.split(" ")[0];
+        byReason[k] = (byReason[k] || 0) + 1;
+      }
+      log(`SKIPPED_OLD ${skipped.length} listing(s) not notified (maxPublishAgeHours=${config.maxPublishAgeHours ?? 6}): ${Object.entries(byReason).map(([k, n]) => `${k}=${n}`).join(" ")}`);
+      for (const sk of skipped.slice(0, 10)) log(` SKIP_OLD[${sk.reason}] ¥${sk.it.price} ${sk.it.area || "?"} 发布=${sk.it.publishTime || "无"} ${sk.it.title} ${sk.it.url}`);
+    }
+    toNotify = kept;
+  }
+  for (const it of matched) {
+    if (it._source === "drop") seenDrop.add(dropKey(it));
+    else seen.add(it.id);
+  }
   state.seenIds = [...seen];
+  state.seenDropKeys = [...seenDrop];
+  {
+    const byId = /* @__PURE__ */ new Map();
+    for (const it of toNotify) {
+      const prev = byId.get(it.id);
+      if (!prev || it._source === "drop") byId.set(it.id, it);
+    }
+    toNotify = [...byId.values()];
+  }
   if (!searchError) {
     state.errorCount = 0;
     state.cooldownUntil = 0;
     state.lastError = null;
+    state.lastErrorFriendly = null;
   }
   state.alertedForErrorStreak = false;
   state.lastSuccess = (/* @__PURE__ */ new Date()).toISOString();
@@ -1041,7 +1232,7 @@ function startProxy() {
 }
 
 // src/gui.html
-var gui_default = '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>闲鱼监控客户端</title>\n<style>\n  * { box-sizing: border-box; }\n  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; margin: 0; background: #f4f6f8; color: #222; }\n  header { background: #ff6a00; color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 12px; }\n  header h1 { font-size: 20px; margin: 0; }\n  header .sub { font-size: 13px; opacity: .9; }\n  main { max-width: 880px; margin: 16px auto; padding: 0 14px 40px; }\n  .card { background: #fff; border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }\n  .card h2 { font-size: 16px; margin: 0 0 12px; }\n  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }\n  .field { display: flex; flex-direction: column; gap: 4px; }\n  .field label { font-size: 13px; color: #555; }\n  input[type=text], input[type=number] { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }\n  input.wide { width: 100%; }\n  button { background: #ff6a00; color: #fff; border: 0; border-radius: 6px; padding: 9px 18px; font-size: 14px; cursor: pointer; }\n  button.secondary { background: #eef1f4; color: #333; }\n  button:disabled { opacity: .5; cursor: default; }\n  .status { font-size: 14px; line-height: 1.9; }\n  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #bbb; margin-right: 6px; }\n  .dot.on { background: #22b573; }\n  .dot.warn { background: #f5a623; }\n  #qrBox { display: none; text-align: center; padding: 10px 0; }\n  #qrImg { max-width: 420px; width: 100%; border: 1px solid #eee; border-radius: 8px; }\n  #log { background: #1e1e1e; color: #d6d6d6; font-family: Consolas, monospace; font-size: 12px;\n         height: 220px; overflow-y: auto; padding: 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }\n  .item { border-bottom: 1px solid #eee; padding: 10px 0; }\n  .item:last-child { border-bottom: 0; }\n  .item .t { font-weight: 600; }\n  .item .meta { color: #666; font-size: 13px; margin: 3px 0; }\n  .item a { color: #ff6a00; text-decoration: none; margin-right: 14px; font-size: 14px; }\n  .hint { color: #888; font-size: 13px; line-height: 1.7; }\n  .switch { display: flex; align-items: center; gap: 8px; font-size: 14px; padding-bottom: 8px; }\n</style>\n</head>\n<body>\n<header>\n  <h1>🏍️ 闲鱼监控客户端</h1>\n  <span class="sub">新上架自动推送到钉钉 · 优先个人卖家</span>\n</header>\n<main>\n  <div class="card" id="activateCard" style="display:none">\n    <h2>🔑 输入卡密激活</h2>\n    <p class="hint">这个程序需要卡密才能使用。把发你程序的人给的 10 位字母卡密复制粘贴到下面，点「激活」。大小写不用管，粘贴进来就行。</p>\n    <div class="field">\n      <label>卡密</label>\n      <input type="text" id="licenseKey" class="wide" placeholder="10 位字母卡密，如 KQXWMRTBZP" maxlength="20" autocomplete="off">\n    </div>\n    <div class="row" style="margin-top:12px">\n      <button id="btnActivate">激活</button>\n      <span id="activateState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card" id="updateCard" style="display:none;background:#fff7e6;border:1px solid #ffd591">\n    <h2 id="updateTitle">⬆️ 有新版已下载好</h2>\n    <p class="hint" id="updateMsg" style="font-size:15px;color:#7a4a00"></p>\n  </div>\n\n  <div id="appMain">\n  <div class="card">\n    <h2>状态</h2>\n    <div class="status" id="statusBox">加载中…</div>\n    <div class="row" style="margin-top:10px">\n      <button id="btnStart">▶ 开始监控</button>\n      <button id="btnStop" class="secondary">⏸ 停止</button>\n      <button id="btnOnce" class="secondary">立即查一次</button>\n      <button id="btnUpdate" class="secondary">检查更新</button>\n      <span id="updateState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card">\n    <h2>① 闲鱼扫码登录</h2>\n    <p class="hint">点下面按钮，二维码会显示在这里，用手机闲鱼 APP「扫一扫」扫码并确认（建议用小号）。如果再弹出脸部验证二维码，扫新图即可。二维码失效快，过期了点「重新生成二维码」马上扫。登录态约 7 天过期，过期后重新扫一次。</p>\n    <div class="row">\n      <button id="btnLogin">扫码登录</button>\n      <button id="btnQr" class="secondary">重新生成二维码</button>\n      <span id="loginState" class="hint"></span>\n    </div>\n    <div id="qrBox"><img id="qrImg" alt="闲鱼登录二维码"></div>\n  </div>\n\n  <div class="card">\n    <h2>② 监控设置</h2>\n    <div class="row">\n      <div class="field" style="flex:2;min-width:220px"><label>关键词（多个用逗号分隔）</label><input type="text" id="keywords"></div>\n      <div class="field"><label>地区（填城市如北京、成都；填全国=全国搜）</label><input type="text" id="region" style="width:90px" placeholder="重庆"></div>\n      <div class="field"><label>最低价（元）</label><input type="number" id="priceMin" style="width:110px"></div>\n      <div class="field"><label>最高价（元）</label><input type="number" id="priceMax" style="width:110px"></div>\n      <label class="switch"><input type="checkbox" id="preferPersonal"> 只看个人卖家（过滤商家）</label>\n    </div>\n    <div class="field" style="margin-top:12px">\n      <label>钉钉机器人 Webhook 地址（钉钉电脑端：群设置 → 智能群助手 → 添加机器人 → 自定义 → 安全设置关键词填「闲鱼」→ 复制 Webhook）</label>\n      <input type="text" id="webhook" class="wide" placeholder="https://oapi.dingtalk.com/robot/send?access_token=...">\n    </div>\n    <div class="row" style="margin-top:12px">\n      <button id="btnSave">保存设置</button>\n      <button id="btnTest" class="secondary">发一条测试推送到钉钉</button>\n      <span id="saveState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card">\n    <h2>最近匹配的商品</h2>\n    <div id="recent"><p class="hint">还没有数据。开始监控后，匹配到的商品会显示在这里。</p></div>\n  </div>\n\n  <div class="card">\n    <h2>运行日志</h2>\n    <div id="log"></div>\n  </div>\n\n  <p class="hint">说明：监控每 5 分钟查一次，只推送新上架的商品到钉钉，消息里带 APP 直达链接，点开直接进闲鱼商品页。程序只做搜索，不发消息、不下单。关闭这个窗口不会停止监控；要彻底退出，请关掉启动程序的黑色窗口。</p>\n  </div>\n</main>\n<script>\nconst $ = (id) => document.getElementById(id);\nlet qrTimer = null;\n\nasync function api(path, opts) {\n  const r = await fetch(path, opts);\n  return r.json().catch(() => ({}));\n}\nfunction fmtTime(iso) {\n  if (!iso) return "—";\n  const d = new Date(iso);\n  return isNaN(d) ? iso : d.toLocaleString("zh-CN", { hour12: false });\n}\nasync function refresh() {\n  const s = await api("/api/status");\n  const lic = s.license || { valid: true };\n  const upd = s.update || {};\n  $("updateCard").style.display = (upd.needsRestart || upd.forced) ? "block" : "none";\n  if (upd.forced && !upd.needsRestart) {\n    $("updateTitle").textContent = "⛔ 旧版本已停用，请更新";\n    $("updateMsg").innerHTML = "当前版本太旧，已停止监控。点下面按钮下载新版，然后关闭黑窗口重新双击「点我启动.bat」。" +\n      \'<div class="row" style="margin-top:10px"><button id="btnForceUpdate">立即更新</button><span id="forceUpdateState" class="hint"></span></div>\';\n    const bf = $("btnForceUpdate");\n    if (bf && !bf.onclick) bf.onclick = async () => {\n      $("forceUpdateState").textContent = "正在下载新版…";\n      const r = await api("/api/check-update", { method: "POST" });\n      $("forceUpdateState").textContent = r.ok ? ("✅ " + (r.message || "")) : ("❌ " + (r.error || "更新失败"));\n      refresh();\n    };\n  } else if (upd.needsRestart) {\n    $("updateTitle").textContent = "⬆️ 有新版已下载好";\n    $("updateMsg").textContent = upd.message || "请关闭黑窗口重新双击「点我启动.bat」生效";\n  }\n  if (s.version) document.querySelector("header .sub").textContent =\n    "新上架自动推送到钉钉 · 优先个人卖家 · v" + s.version;\n  $("activateCard").style.display = lic.valid ? "none" : "block";\n  $("appMain").style.display = lic.valid ? "block" : "none";\n  if (!lic.valid) {\n    if (lic.error && lic.activated) $("activateState").textContent = "❌ " + lic.error;\n    return;\n  }\n  const cool = s.cooldownUntil && s.cooldownUntil > Date.now();\n  const lines = [\n    `<span class="dot on"></span>卡密：已激活，有效期到 ${fmtTime(new Date(lic.exp).toISOString())}（剩余约 ${lic.daysLeft} 天）`,\n    `<span class="dot ${s.running ? "on" : ""}"></span>监控：${s.running ? "运行中（每 5 分钟查一次）" : "未运行"}`,\n    `<span class="dot ${s.loggedIn ? "on" : "warn"}"></span>闲鱼登录：${s.loggedIn ? "已登录" : "未登录，请先扫码登录"}`,\n    `<span class="dot ${s.webhookSet ? "on" : "warn"}"></span>钉钉推送：${s.webhookSet ? "已配置" : "未配置 Webhook"}`,\n    `上次检查：${fmtTime(s.lastRun)}　上次成功：${fmtTime(s.lastSuccess)}`,\n  ];\n  if (cool) lines.push(`<span class="dot warn"></span>闲鱼风控冷却中，到 ${fmtTime(new Date(s.cooldownUntil).toISOString())} 自动恢复（这段时间的新车恢复后会补推）`);\n  if (s.lastError && !cool) lines.push(`最近错误：${s.lastError}`);\n  if (s.loginState) lines.push(`登录进度：${s.loginState}`);\n  if (s.root) lines.push(`数据目录：${escapeHtml(s.root)}`);\n  if (upd.message) lines.push(`更新：${escapeHtml(upd.message)}`);\n  $("statusBox").innerHTML = lines.join("<br>");\n  $("btnStart").disabled = s.running;\n  $("btnStop").disabled = !s.running;\n  if (s.config && document.activeElement.tagName !== "INPUT") {\n    $("keywords").value = (s.config.keywords || []).join("，");\n    $("region").value = s.config.region || "";\n    $("priceMin").value = s.config.priceMin ?? "";\n    $("priceMax").value = s.config.priceMax ?? "";\n    $("preferPersonal").checked = !!s.config.preferPersonalSellers;\n    if (s.webhookMasked && !$("webhook").value) $("webhook").placeholder = "已保存：" + s.webhookMasked + "（留空不修改）";\n  }\n  if (s.recent && s.recent.length) {\n    $("recent").innerHTML = s.recent.map(it => `\n      <div class="item">\n        <div class="t">${escapeHtml(it.title || "(无标题)")}</div>\n        <div class="meta">¥${it.price ?? "?"}｜${escapeHtml(it.area || "")}｜卖家：${escapeHtml(it.sellerNick || "?")}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}｜发布：${fmtTime(it.publishTime)}</div>\n        <a href="fleamarket://item?id=${it.id}">👉 APP直达</a>\n        <a href="${it.url}" target="_blank">网页版打开</a>\n      </div>`).join("");\n  }\n  const logEl = $("log");\n  const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;\n  logEl.textContent = (s.logs || []).join("\\n");\n  if (atBottom) logEl.scrollTop = logEl.scrollHeight;\n  if (s.loginState === "waiting-scan" || s.loginState === "verifying") showQr();\n  if (s.loginState === "success") { hideQr(); $("loginState").textContent = "✅ 登录成功"; }\n}\nfunction escapeHtml(s) { return String(s).replace(/[&<>"\']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c])); }\nfunction showQr() {\n  $("qrBox").style.display = "block";\n  if (!qrTimer) {\n    const upd = () => { $("qrImg").src = "/api/qr.png?t=" + Date.now(); };\n    upd(); qrTimer = setInterval(upd, 4000);\n  }\n}\nfunction hideQr() { $("qrBox").style.display = "none"; if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }\n\n$("btnStart").onclick = async () => { await api("/api/start", { method: "POST" }); refresh(); };\n$("btnStop").onclick = async () => { await api("/api/stop", { method: "POST" }); refresh(); };\n$("btnOnce").onclick = async () => { await api("/api/run-once", { method: "POST" }); refresh(); };\n$("btnLogin").onclick = async () => {\n  $("loginState").textContent = "正在生成二维码，请稍等…";\n  showQr();\n  await api("/api/login", { method: "POST" });\n  refresh();\n};\n$("btnQr").onclick = async () => {\n  $("loginState").textContent = "正在重新生成二维码…";\n  await api("/api/login", { method: "POST" });\n  showQr(); refresh();\n};\n$("btnSave").onclick = async () => {\n  const body = {\n    keywords: $("keywords").value.split(/[,，]/).map(x => x.trim()).filter(Boolean),\n    region: $("region").value.trim(),\n    priceMin: Number($("priceMin").value) || null,\n    priceMax: Number($("priceMax").value) || null,\n    preferPersonalSellers: $("preferPersonal").checked,\n    webhook: $("webhook").value.trim(),\n  };\n  const r = await api("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });\n  $("saveState").textContent = r.ok ? "✅ 已保存" : ("❌ " + (r.error || "保存失败"));\n  if (r.ok) $("webhook").value = "";\n  refresh();\n};\n$("btnTest").onclick = async () => {\n  const r = await api("/api/test-dingtalk", { method: "POST" });\n  $("saveState").textContent = r.ok ? "✅ 测试推送已发送，看钉钉群" : ("❌ " + (r.error || "发送失败"));\n};\n$("btnUpdate").onclick = async () => {\n  $("updateState").textContent = "正在检查更新…";\n  const r = await api("/api/check-update", { method: "POST" });\n  $("updateState").textContent = r.ok ? ("✅ " + (r.message || "")) : ("❌ " + (r.error || "检查失败"));\n  refresh();\n};\n$("btnActivate").onclick = async () => {\n  const key = $("licenseKey").value.trim();\n  if (!key) { $("activateState").textContent = "❌ 先把卡密粘贴进来"; return; }\n  $("activateState").textContent = "正在验证…";\n  const r = await api("/api/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }) });\n  if (r.ok) {\n    $("activateState").textContent = "✅ 激活成功";\n    $("licenseKey").value = "";\n    refresh();\n  } else {\n    $("activateState").textContent = "❌ " + (r.error || "激活失败");\n  }\n};\n$("licenseKey").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnActivate").click(); });\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n';
+var gui_default = '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>闲鱼监控客户端</title>\n<style>\n  * { box-sizing: border-box; }\n  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; margin: 0; background: #f4f6f8; color: #222; }\n  header { background: #ff6a00; color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 12px; }\n  header h1 { font-size: 20px; margin: 0; }\n  header .sub { font-size: 13px; opacity: .9; }\n  main { max-width: 880px; margin: 16px auto; padding: 0 14px 40px; }\n  .card { background: #fff; border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }\n  .card h2 { font-size: 16px; margin: 0 0 12px; }\n  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }\n  .field { display: flex; flex-direction: column; gap: 4px; }\n  .field label { font-size: 13px; color: #555; }\n  input[type=text], input[type=number] { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }\n  input.wide { width: 100%; }\n  button { background: #ff6a00; color: #fff; border: 0; border-radius: 6px; padding: 9px 18px; font-size: 14px; cursor: pointer; }\n  button.secondary { background: #eef1f4; color: #333; }\n  button:disabled { opacity: .5; cursor: default; }\n  .status { font-size: 14px; line-height: 1.9; }\n  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #bbb; margin-right: 6px; }\n  .dot.on { background: #22b573; }\n  .dot.warn { background: #f5a623; }\n  #qrBox { display: none; text-align: center; padding: 10px 0; }\n  #qrImg { max-width: 420px; width: 100%; border: 1px solid #eee; border-radius: 8px; }\n  #log { background: #1e1e1e; color: #d6d6d6; font-family: Consolas, monospace; font-size: 12px;\n         height: 220px; overflow-y: auto; padding: 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }\n  .item { border-bottom: 1px solid #eee; padding: 10px 0; }\n  .item:last-child { border-bottom: 0; }\n  .item .t { font-weight: 600; }\n  .item .meta { color: #666; font-size: 13px; margin: 3px 0; }\n  .item a { color: #ff6a00; text-decoration: none; margin-right: 14px; font-size: 14px; }\n  .hint { color: #888; font-size: 13px; line-height: 1.7; }\n  .switch { display: flex; align-items: center; gap: 8px; font-size: 14px; padding-bottom: 8px; }\n</style>\n</head>\n<body>\n<header>\n  <h1>🏍️ 闲鱼监控客户端</h1>\n  <span class="sub">新上架自动推送到钉钉 · 优先个人卖家</span>\n</header>\n<main>\n  <div class="card" id="activateCard" style="display:none">\n    <h2>🔑 输入卡密激活</h2>\n    <p class="hint">这个程序需要卡密才能使用。把发你程序的人给的 10 位字母卡密复制粘贴到下面，点「激活」。大小写不用管，粘贴进来就行。</p>\n    <div class="field">\n      <label>卡密</label>\n      <input type="text" id="licenseKey" class="wide" placeholder="10 位字母卡密，如 KQXWMRTBZP" maxlength="20" autocomplete="off">\n    </div>\n    <div class="row" style="margin-top:12px">\n      <button id="btnActivate">激活</button>\n      <span id="activateState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card" id="updateCard" style="display:none;background:#fff7e6;border:1px solid #ffd591">\n    <h2 id="updateTitle">⬆️ 有新版已下载好</h2>\n    <p class="hint" id="updateMsg" style="font-size:15px;color:#7a4a00"></p>\n  </div>\n\n  <div id="appMain">\n  <div class="card">\n    <h2>状态</h2>\n    <div class="status" id="statusBox">加载中…</div>\n    <div class="row" style="margin-top:10px">\n      <button id="btnStart">▶ 开始监控</button>\n      <button id="btnStop" class="secondary">⏸ 停止</button>\n      <button id="btnOnce" class="secondary">立即查一次</button>\n      <button id="btnUpdate" class="secondary">检查更新</button>\n      <span id="updateState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card">\n    <h2>① 闲鱼扫码登录</h2>\n    <p class="hint">点下面按钮，二维码会显示在这里，用手机闲鱼 APP「扫一扫」扫码并确认（建议用小号）。如果再弹出脸部验证二维码，扫新图即可。二维码失效快，过期了点「重新生成二维码」马上扫。登录态约 7 天过期，过期后重新扫一次。</p>\n    <div class="row">\n      <button id="btnLogin">扫码登录</button>\n      <button id="btnQr" class="secondary">重新生成二维码</button>\n      <span id="loginState" class="hint"></span>\n    </div>\n    <div id="qrBox"><img id="qrImg" alt="闲鱼登录二维码"></div>\n  </div>\n\n  <div class="card">\n    <h2>② 监控设置</h2>\n    <div class="row">\n      <div class="field" style="flex:2;min-width:220px"><label>关键词（多个用逗号分隔；留空=不限制关键词，按地区+价格看最新，填什么搜什么）</label><input type="text" id="keywords" placeholder="留空也可以"></div>\n      <div class="field"><label>地区（填城市如重庆、北京、成都=搜全市所有区县，如全重庆；填全国=全国搜）</label><input type="text" id="region" style="width:90px" placeholder="重庆"></div>\n      <div class="field"><label>最低价（元）</label><input type="number" id="priceMin" style="width:110px"></div>\n      <div class="field"><label>最高价（元）</label><input type="number" id="priceMax" style="width:110px"></div>\n      <label class="switch"><input type="checkbox" id="preferPersonal"> 只看个人卖家（过滤商家）</label>\n      <label class="switch"><input type="checkbox" id="watchPriceDrop"> 同时盯新降价（刚降价的车也推，隔一轮查一次，不容易被挤爆）</label>\n    </div>\n    <div class="field" style="margin-top:12px">\n      <label>钉钉机器人 Webhook 地址（钉钉电脑端：群设置 → 智能群助手 → 添加机器人 → 自定义 → 安全设置关键词填「闲鱼」→ 复制 Webhook）</label>\n      <input type="text" id="webhook" class="wide" placeholder="https://oapi.dingtalk.com/robot/send?access_token=...">\n    </div>\n    <div class="row" style="margin-top:12px">\n      <button id="btnSave">保存设置</button>\n      <button id="btnTest" class="secondary">发一条测试推送到钉钉</button>\n      <span id="saveState" class="hint"></span>\n    </div>\n  </div>\n\n  <div class="card">\n    <h2>最近匹配的商品</h2>\n    <div id="recent"><p class="hint">还没有数据。开始监控后，匹配到的商品会显示在这里。</p></div>\n  </div>\n\n  <div class="card">\n    <h2>运行日志</h2>\n    <div id="log"></div>\n  </div>\n\n  <p class="hint">说明：监控每 5 分钟查一次新发布、隔一轮查一次新降价，把新上架和刚降价的商品推送到钉钉，消息里带 APP 直达链接，点开直接进闲鱼商品页。程序只做搜索，不发消息、不下单。关闭这个窗口不会停止监控；要彻底退出，请关掉启动程序的黑色窗口。</p>\n  </div>\n</main>\n<script>\nconst $ = (id) => document.getElementById(id);\nlet qrTimer = null;\n\nasync function api(path, opts) {\n  const r = await fetch(path, opts);\n  return r.json().catch(() => ({}));\n}\nfunction fmtTime(iso) {\n  if (!iso) return "—";\n  const d = new Date(iso);\n  return isNaN(d) ? iso : d.toLocaleString("zh-CN", { hour12: false });\n}\nasync function refresh() {\n  const s = await api("/api/status");\n  const lic = s.license || { valid: true };\n  const upd = s.update || {};\n  $("updateCard").style.display = (upd.needsRestart || upd.forced) ? "block" : "none";\n  if (upd.forced && !upd.needsRestart) {\n    $("updateTitle").textContent = "⛔ 旧版本已停用，请更新";\n    $("updateMsg").innerHTML = "当前版本太旧，已停止监控。点下面按钮下载新版，然后关闭黑窗口重新双击「点我启动.bat」。" +\n      \'<div class="row" style="margin-top:10px"><button id="btnForceUpdate">立即更新</button><span id="forceUpdateState" class="hint"></span></div>\';\n    const bf = $("btnForceUpdate");\n    if (bf && !bf.onclick) bf.onclick = async () => {\n      $("forceUpdateState").textContent = "正在下载新版…";\n      const r = await api("/api/check-update", { method: "POST" });\n      $("forceUpdateState").textContent = r.ok ? ("✅ " + (r.message || "")) : ("❌ " + (r.error || "更新失败"));\n      refresh();\n    };\n  } else if (upd.needsRestart) {\n    $("updateTitle").textContent = "⬆️ 有新版已下载好";\n    $("updateMsg").textContent = upd.message || "请关闭黑窗口重新双击「点我启动.bat」生效";\n  }\n  if (s.version) document.querySelector("header .sub").textContent =\n    "新上架自动推送到钉钉 · 优先个人卖家 · v" + s.version;\n  $("activateCard").style.display = lic.valid ? "none" : "block";\n  $("appMain").style.display = lic.valid ? "block" : "none";\n  if (!lic.valid) {\n    if (lic.error && lic.activated) $("activateState").textContent = "❌ " + lic.error;\n    return;\n  }\n  const cool = s.cooldownUntil && s.cooldownUntil > Date.now();\n  const lines = [\n    `<span class="dot on"></span>卡密：已激活，有效期到 ${fmtTime(new Date(lic.exp).toISOString())}（剩余约 ${lic.daysLeft} 天）`,\n    `<span class="dot ${s.running ? "on" : ""}"></span>监控：${s.running ? "运行中（每 5 分钟查一次）" : "未运行"}`,\n    `<span class="dot ${s.loggedIn ? "on" : "warn"}"></span>闲鱼登录：${s.loggedIn ? "已登录" : "未登录，点下面扫码登录，用闲鱼 App 扫一下就好"}`,\n    `<span class="dot ${s.webhookSet ? "on" : "warn"}"></span>钉钉推送：${s.webhookSet ? "已配置" : "未配置 Webhook"}`,\n    `上次检查：${fmtTime(s.lastRun)}　上次成功：${fmtTime(s.lastSuccess)}`,\n  ];\n  if (cool) {\n    const mins = Math.max(1, Math.ceil((s.cooldownUntil - Date.now()) / 60000));\n    lines.push(`<span class="dot warn"></span>冷却中，还剩约 ${mins} 分钟（到 ${fmtTime(new Date(s.cooldownUntil).toISOString())}）自动恢复，不用操作，也别反复点「立即检查」，这段时间的新车恢复后会补推`);\n  }\n  if (s.lastErrorFriendly) lines.push(`<span class="dot warn"></span>${escapeHtml(s.lastErrorFriendly)}`);\n  else if (s.lastError && !cool) lines.push(`最近错误：${escapeHtml(s.lastError)}`);\n  if (s.loginState) lines.push(`登录进度：${s.loginState}`);\n  if (s.root) lines.push(`数据目录：${escapeHtml(s.root)}`);\n  if (upd.message) lines.push(`更新：${escapeHtml(upd.message)}`);\n  $("statusBox").innerHTML = lines.join("<br>");\n  $("btnStart").disabled = s.running;\n  $("btnStop").disabled = !s.running;\n  if (s.config && document.activeElement.tagName !== "INPUT") {\n    $("keywords").value = (s.config.keywords || []).join("，");\n    $("region").value = s.config.region || "";\n    $("priceMin").value = s.config.priceMin ?? "";\n    $("priceMax").value = s.config.priceMax ?? "";\n    $("preferPersonal").checked = !!s.config.preferPersonalSellers;\n    $("watchPriceDrop").checked = s.config.watchPriceDrop !== false;\n    if (s.webhookMasked && !$("webhook").value) $("webhook").placeholder = "已保存：" + s.webhookMasked + "（留空不修改）";\n  }\n  if (s.recent && s.recent.length) {\n    $("recent").innerHTML = s.recent.map(it => `\n      <div class="item">\n        <div class="t">${it.source === "drop" ? "【新降价】" : ""}${escapeHtml(it.title || "(无标题)")}</div>\n        <div class="meta">¥${it.price ?? "?"}｜${escapeHtml(it.area || "")}｜卖家：${escapeHtml(it.sellerNick || "?")}${it.sellerVerdict === "suspected" ? "｜⚠️疑似商家" : ""}｜发布：${fmtTime(it.publishTime)}</div>\n        <a href="fleamarket://item?id=${it.id}">👉 APP直达</a>\n        <a href="${it.url}" target="_blank">网页版打开</a>\n      </div>`).join("");\n  }\n  const logEl = $("log");\n  const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;\n  logEl.textContent = (s.logs || []).join("\\n");\n  if (atBottom) logEl.scrollTop = logEl.scrollHeight;\n  if (s.loginState === "waiting-scan" || s.loginState === "verifying") showQr();\n  if (s.loginState === "success") { hideQr(); $("loginState").textContent = "✅ 登录成功"; }\n}\nfunction escapeHtml(s) { return String(s).replace(/[&<>"\']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c])); }\nfunction showQr() {\n  $("qrBox").style.display = "block";\n  if (!qrTimer) {\n    const upd = () => { $("qrImg").src = "/api/qr.png?t=" + Date.now(); };\n    upd(); qrTimer = setInterval(upd, 4000);\n  }\n}\nfunction hideQr() { $("qrBox").style.display = "none"; if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }\n\n$("btnStart").onclick = async () => { await api("/api/start", { method: "POST" }); refresh(); };\n$("btnStop").onclick = async () => { await api("/api/stop", { method: "POST" }); refresh(); };\n$("btnOnce").onclick = async () => { await api("/api/run-once", { method: "POST" }); refresh(); };\n$("btnLogin").onclick = async () => {\n  $("loginState").textContent = "正在生成二维码，请稍等…";\n  showQr();\n  await api("/api/login", { method: "POST" });\n  refresh();\n};\n$("btnQr").onclick = async () => {\n  $("loginState").textContent = "正在重新生成二维码…";\n  await api("/api/login", { method: "POST" });\n  showQr(); refresh();\n};\n$("btnSave").onclick = async () => {\n  const body = {\n    keywords: $("keywords").value.split(/[,，]/).map(x => x.trim()).filter(Boolean),\n    region: $("region").value.trim(),\n    priceMin: Number($("priceMin").value) || null,\n    priceMax: Number($("priceMax").value) || null,\n    preferPersonalSellers: $("preferPersonal").checked,\n    watchPriceDrop: $("watchPriceDrop").checked,\n    webhook: $("webhook").value.trim(),\n  };\n  const r = await api("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });\n  $("saveState").textContent = r.ok ? "✅ 已保存" : ("❌ " + (r.error || "保存失败"));\n  if (r.ok) $("webhook").value = "";\n  refresh();\n};\n$("btnTest").onclick = async () => {\n  const r = await api("/api/test-dingtalk", { method: "POST" });\n  $("saveState").textContent = r.ok ? "✅ 测试推送已发送，看钉钉群" : ("❌ " + (r.error || "发送失败"));\n};\n$("btnUpdate").onclick = async () => {\n  $("updateState").textContent = "正在检查更新…";\n  const r = await api("/api/check-update", { method: "POST" });\n  $("updateState").textContent = r.ok ? ("✅ " + (r.message || "")) : ("❌ " + (r.error || "检查失败"));\n  refresh();\n};\n$("btnActivate").onclick = async () => {\n  const key = $("licenseKey").value.trim();\n  if (!key) { $("activateState").textContent = "❌ 先把卡密粘贴进来"; return; }\n  $("activateState").textContent = "正在验证…";\n  const r = await api("/api/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }) });\n  if (r.ok) {\n    $("activateState").textContent = "✅ 激活成功";\n    $("licenseKey").value = "";\n    refresh();\n  } else {\n    $("activateState").textContent = "❌ " + (r.error || "激活失败");\n  }\n};\n$("licenseKey").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnActivate").click(); });\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n';
 
 // src/default-config.json
 var default_config_default = {
@@ -1065,10 +1256,7 @@ var default_config_default = {
     "车模"
   ],
   keywords: [
-    "巡航摩托车",
-    "拉力摩托车",
-    "仿赛摩托车",
-    "街车摩托车"
+    "摩托车"
   ],
   notifyBatchSize: 5,
   notifyChannel: "dingtalk",
@@ -1086,7 +1274,7 @@ var default_config_default = {
   sortValue: "desc",
   wechatBridgeDir: "../wechat-bridge",
   preferPersonalSellers: true,
-  merchantExcludeScore: 3,
+  merchantExcludeScore: 4,
   merchantSameSellerThreshold: 3,
   merchantSellerItemCountThreshold: 20,
   sellerBlacklist: [],
@@ -1174,7 +1362,11 @@ var default_config_default = {
     "骑得少",
     "个人车",
     "一手车",
-    "自用一手"
+    "自用一手",
+    "真实私人",
+    "私人车",
+    "个人日常",
+    "本人"
   ],
   keywordsPerRun: 1,
   startJitterMs: [
@@ -1182,11 +1374,13 @@ var default_config_default = {
     3e4
   ],
   blockedCooldownMinutes: 60,
-  errorCooldownMinutes: 10
+  errorCooldownMinutes: 10,
+  maxPublishAgeHours: 6,
+  watchPriceDrop: true
 };
 
 // src/app.mjs
-var APP_VERSION = "1.1.0";
+var APP_VERSION = "1.2.3";
 var UPDATE_BASES = process.env.XY_UPDATE_BASE ? [process.env.XY_UPDATE_BASE.replace(/\/$/, "")] : [
   "https://cdn.jsdelivr.net/gh/tg15111951215-hash/xianyu-monitor-updates@main",
   "https://raw.githubusercontent.com/tg15111951215-hash/xianyu-monitor-updates/main"
@@ -1346,6 +1540,32 @@ function main() {
   if (!import_node_fs3.default.existsSync(configPath)) {
     import_node_fs3.default.writeFileSync(configPath, JSON.stringify(default_config_default, null, 2));
   }
+  try {
+    const cfg = JSON.parse(import_node_fs3.default.readFileSync(configPath, "utf8"));
+    let changed = false;
+    if (cfg.maxPublishAgeHours === void 0) {
+      cfg.maxPublishAgeHours = 6;
+      changed = true;
+    }
+    if (cfg.watchPriceDrop === void 0) {
+      cfg.watchPriceDrop = true;
+      changed = true;
+    }
+    if (cfg.merchantExcludeScore === 3) {
+      cfg.merchantExcludeScore = 4;
+      changed = true;
+    }
+    if (Array.isArray(cfg.personalSignalWords)) {
+      for (const w of ["真实私人", "私人车", "个人日常", "本人"]) {
+        if (!cfg.personalSignalWords.includes(w)) {
+          cfg.personalSignalWords.push(w);
+          changed = true;
+        }
+      }
+    }
+    if (changed) import_node_fs3.default.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+  } catch {
+  }
   const readConfig = () => JSON.parse(import_node_fs3.default.readFileSync(configPath, "utf8"));
   const webhookFile = () => import_node_path3.default.join(ROOT3, readConfig().dingtalkWebhookFile || "state/dingtalk-webhook.txt");
   const readWebhook = () => {
@@ -1474,7 +1694,10 @@ function main() {
           sellerNick: it.sellerNick,
           sellerVerdict: it.sellerVerdict,
           publishTime: it.publishTime,
-          url: it.url
+          url: it.url,
+          source: it._source || "publish",
+          dropPercent: it.dropPercent ?? null,
+          oriPrice: it.oriPrice ?? null
         }));
         const byId = new Map([...fresh, ...recent].map((x) => [x.id, x]));
         recent = [...byId.values()].slice(0, 30);
@@ -1483,11 +1706,11 @@ function main() {
         } catch {
         }
       }
-      if (r.error && /SESSION_EXPIRED|Session过期|TOKEN_EXPIRED/.test(r.error)) {
-        pushLog(`${stamp()} ⚠️ 闲鱼登录已过期，请重新扫码登录`);
+      if (r.error) {
+        pushLog(`${stamp()} ℹ️ ${friendlyError(r.error, r.cooldownUntil).message}`);
       }
     } catch (e) {
-      pushLog(`${stamp()} 检查出错：${e.message}`);
+      pushLog(`${stamp()} ℹ️ ${friendlyError(e.message).message}（原始错误：${e.message}）`);
     } finally {
       checking = false;
     }
@@ -1546,7 +1769,7 @@ function main() {
     if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?/.test(url)) {
       return { ok: false, error: "还没填钉钉 Webhook 地址，先在设置里填写并保存" };
     }
-    const text = "## 🏍️ 闲鱼 xianyu 监控客户端测试\n\n皇叔，钉钉推送通了！以后有新上架的摩托（巡航/拉力/仿赛/街车），会推到这个群，点 APP直达 就能进闲鱼商品页。";
+    const text = "## 🏍️ 闲鱼 xianyu 监控客户端测试\n\n皇叔，钉钉推送通了！以后有新上架的摩托车，会推到这个群，点 APP直达 就能进闲鱼商品页。";
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1679,6 +1902,7 @@ function main() {
           lastRun: st.lastRun || null,
           lastSuccess: st.lastSuccess || null,
           lastError: st.lastError || null,
+          lastErrorFriendly: st.lastErrorFriendly || (st.lastError ? friendlyError(st.lastError, st.cooldownUntil).message : null),
           cooldownUntil: st.cooldownUntil || 0,
           recent,
           logs: logs.slice(-120),
@@ -1767,7 +1991,7 @@ function main() {
         for await (const chunk of req) body += chunk;
         const data = JSON.parse(body || "{}");
         const cfg = readConfig();
-        if (Array.isArray(data.keywords) && data.keywords.length) cfg.keywords = data.keywords;
+        if (Array.isArray(data.keywords)) cfg.keywords = data.keywords.map((x) => String(x).trim()).filter(Boolean);
         if (typeof data.region === "string") {
           cfg.region = data.region;
           cfg.requireRegionMatch = !!data.region && data.region !== "全国";
@@ -1775,6 +1999,7 @@ function main() {
         if (data.priceMin !== void 0) cfg.priceMin = data.priceMin;
         if (data.priceMax !== void 0) cfg.priceMax = data.priceMax;
         if (typeof data.preferPersonalSellers === "boolean") cfg.preferPersonalSellers = data.preferPersonalSellers;
+        if (typeof data.watchPriceDrop === "boolean") cfg.watchPriceDrop = data.watchPriceDrop;
         import_node_fs3.default.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
         if (data.webhook) {
           if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?/.test(data.webhook)) {
